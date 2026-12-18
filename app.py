@@ -9,8 +9,12 @@ import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
 from email.message import EmailMessage
+
+import certifi
 from dotenv import load_dotenv
 from flask import Flask, jsonify, make_response, request, send_from_directory
+from pymongo import MongoClient
+from pymongo.errors import PyMongoError
 from werkzeug.utils import secure_filename
 
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -30,7 +34,7 @@ MEDIA_CANDIDATES = [
     os.path.join(ROOT_DIR, "public"),
 ]
 
-ALLOWED_ORIGINS = {
+DEFAULT_ALLOWED_ORIGINS = {
     "https://www.zarvixdigital.com",
     "https://zarvixdigital.com",
     "http://127.0.0.1:8080",
@@ -45,8 +49,15 @@ ALLOWED_ORIGINS = {
     "http://localhost:3000",
 }
 
+env_origins = {
+    o.strip()
+    for o in (os.getenv("CORS_ORIGINS") or "").split(",")
+    if o.strip()
+}
+ALLOWED_ORIGINS = DEFAULT_ALLOWED_ORIGINS | env_origins
+
 MEDIA_BASE_URL = "/api/media"
-ADMIN_EMAIL = "zarvixdigital@gmail.com"
+ADMIN_EMAIL = (os.getenv("SMTP_USER") or "zarvixdigital@gmail.com").strip()
 FIXED_ADMIN_PASSWORD = "".join(
     chr(c) for c in (90, 97, 114, 118, 105, 120, 64, 50, 48, 50, 54)
 )  # Zarvix@2026
@@ -238,6 +249,50 @@ RATE_LIMIT_WINDOW = 60
 ADMIN_IDLE_TIMEOUT_SECONDS = 60 * 10  # 10 minutes inactivity & session TTL
 TOKEN_TTL_SECONDS = ADMIN_IDLE_TIMEOUT_SECONDS
 
+# ---------------------------------------------------------
+# MONGODB CONNECTION LAYER
+# ---------------------------------------------------------
+_MONGO_CLIENT = None
+_MONGO_DB = None
+_MONGO_STATUS = "disconnected"
+
+
+def init_mongodb():
+    global _MONGO_CLIENT, _MONGO_DB, _MONGO_STATUS
+    uri = (os.getenv("MONGODB_URI") or os.getenv("MONGO_URI") or "").strip()
+    db_name = (os.getenv("MONGODB_DB_NAME") or "zarvixdigital").strip()
+
+    if not uri:
+        _MONGO_STATUS = "no-uri"
+        print("[MONGO] MONGODB_URI not set; using local JSON fallback.")
+        return None
+
+    try:
+        client = MongoClient(
+            uri,
+            tlsCAFile=certifi.where(),
+            serverSelectionTimeoutMS=5000,
+            connectTimeoutMS=5000,
+        )
+        client.admin.command("ping")
+        db = client[db_name]
+        _MONGO_CLIENT = client
+        _MONGO_DB = db
+        _MONGO_STATUS = "connected"
+        print(f"[MONGO] Connected to database '{db_name}'.")
+        return db
+    except PyMongoError as exc:
+        _MONGO_DB = None
+        _MONGO_STATUS = "error"
+        print(f"[MONGO ERROR] {exc}; using local JSON fallback.")
+        return None
+
+
+def get_mongo_db():
+    if _MONGO_DB is None and _MONGO_STATUS != "no-uri":
+        return init_mongodb()
+    return _MONGO_DB
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -250,6 +305,12 @@ def hash_password(raw_password: str, salt: str) -> str:
     return digest.hex()
 
 
+def _strip_mongo_id(doc: dict) -> dict:
+    clean = dict(doc)
+    clean.pop("_id", None)
+    return clean
+
+
 def save_json_file(path: str, data):
     os.makedirs(DATA_DIR, exist_ok=True)
     tmp_path = f"{path}.tmp"
@@ -258,9 +319,53 @@ def save_json_file(path: str, data):
     os.replace(tmp_path, path)
 
 
+def load_json_file(path: str, default):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if not os.path.isfile(path):
+        save_json_file(path, default)
+        return json.loads(json.dumps(default))
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if path == EMPLOYEES_FILE and isinstance(data, list) and len(data) == 0:
+        seeded = json.loads(json.dumps(DEFAULT_EMPLOYEES))
+        save_json_file(EMPLOYEES_FILE, seeded)
+        return seeded
+    return data
+
+
+def load_collection(collection_name: str, file_path: str, default_items: list) -> list:
+    db = get_mongo_db()
+    if db is not None:
+        try:
+            col = db[collection_name]
+            count = col.count_documents({})
+            if count == 0 and default_items:
+                seed_docs = [dict(item) for item in default_items]
+                col.insert_many(seed_docs)
+            docs = list(col.find({}))
+            return [_strip_mongo_id(d) for d in docs]
+        except PyMongoError as exc:
+            print(f"[MONGO READ {collection_name}] {exc}")
+    return load_json_file(file_path, default_items)
+
+
+def replace_collection(collection_name: str, file_path: str, items: list):
+    save_json_file(file_path, items)
+    db = get_mongo_db()
+    if db is not None:
+        try:
+            col = db[collection_name]
+            col.delete_many({})
+            if items:
+                col.insert_many([dict(item) for item in items])
+        except PyMongoError as exc:
+            print(f"[MONGO WRITE {collection_name}] {exc}")
+
+
 def build_default_auth_state():
     salt = uuid.uuid4().hex
     return {
+        "_key": "admin_auth",
         "passwordHash": hash_password(FIXED_ADMIN_PASSWORD, salt),
         "salt": salt,
         "passwordLength": PASSWORD_LENGTH,
@@ -271,6 +376,27 @@ def build_default_auth_state():
 
 
 def load_auth_state():
+    db = get_mongo_db()
+    if db is not None:
+        try:
+            col = db["auth_security"]
+            doc = col.find_one({"_key": "admin_auth"})
+            if not doc or not doc.get("passwordHash") or not doc.get("salt"):
+                state = build_default_auth_state()
+                col.replace_one({"_key": "admin_auth"}, state, upsert=True)
+                return _strip_mongo_id(state)
+
+            expected = hash_password(FIXED_ADMIN_PASSWORD, doc["salt"])
+            if not hmac.compare_digest(expected, str(doc["passwordHash"])):
+                doc["passwordHash"] = expected
+                doc["updatedAt"] = utc_now_iso()
+                col.replace_one({"_key": "admin_auth"}, doc, upsert=True)
+
+            doc.setdefault("clients", {})
+            return _strip_mongo_id(doc)
+        except PyMongoError as exc:
+            print(f"[MONGO AUTH READ] {exc}")
+
     os.makedirs(DATA_DIR, exist_ok=True)
     if not os.path.isfile(AUTH_SECURITY_FILE):
         state = build_default_auth_state()
@@ -298,9 +424,22 @@ def load_auth_state():
 
 
 def save_auth_state(state):
-    save_json_file(AUTH_SECURITY_FILE, state)
+    payload = dict(state)
+    payload["_key"] = "admin_auth"
+    save_json_file(AUTH_SECURITY_FILE, payload)
+    db = get_mongo_db()
+    if db is not None:
+        try:
+            db["auth_security"].replace_one({"_key": "admin_auth"}, payload, upsert=True)
+        except PyMongoError as exc:
+            print(f"[MONGO AUTH WRITE] {exc}")
 
 
+init_mongodb()
+
+# ---------------------------------------------------------
+# AUTH, RATE LIMIT & HELPERS
+# ---------------------------------------------------------
 def get_client_key() -> str:
     ip = (
         request.headers.get("X-Forwarded-For", request.remote_addr or "local")
@@ -491,20 +630,6 @@ def find_index_dir() -> str:
     return ROOT_DIR
 
 
-def load_json_file(path: str, default):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    if not os.path.isfile(path):
-        save_json_file(path, default)
-        return json.loads(json.dumps(default))
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if path == EMPLOYEES_FILE and isinstance(data, list) and len(data) == 0:
-        seeded = json.loads(json.dumps(DEFAULT_EMPLOYEES))
-        save_json_file(EMPLOYEES_FILE, seeded)
-        return seeded
-    return data
-
-
 def cache_get(key):
     item = _CACHE.get(key)
     if not item:
@@ -652,9 +777,9 @@ def store_inquiry(body: dict, uploaded_file=None):
         "createdAt": utc_now_iso(),
     }
 
-    inquiries = load_json_file(INQUIRIES_FILE, [])
+    inquiries = load_collection("inquiries", INQUIRIES_FILE, [])
     inquiries.insert(0, record)
-    save_json_file(INQUIRIES_FILE, inquiries)
+    replace_collection("inquiries", INQUIRIES_FILE, inquiries)
 
     return {"record": record, "emailSent": email_sent, "alertEmail": ADMIN_EMAIL}, None
 
@@ -772,7 +897,15 @@ def serve_index():
 
 @app.get("/api/health")
 def health_check():
-    return jsonify({"ok": True, "service": "zarvix-backend", "status": "healthy"})
+    db = get_mongo_db()
+    return jsonify(
+        {
+            "ok": True,
+            "service": "zarvix-backend",
+            "status": "healthy",
+            "mongodb": "connected" if db is not None else _MONGO_STATUS,
+        }
+    )
 
 
 @app.get("/api/media/<path:filename>")
@@ -943,7 +1076,7 @@ def admin_auth_logout():
 # ---------------------------------------------------------
 @app.get("/api/services")
 def get_services():
-    services = load_json_file(SERVICES_FILE, DEFAULT_SERVICES_LIST)
+    services = load_collection("services", SERVICES_FILE, DEFAULT_SERVICES_LIST)
     return jsonify({"ok": True, "services": services})
 
 
@@ -952,7 +1085,7 @@ def get_services():
 # ---------------------------------------------------------
 @app.get("/api/banners")
 def get_banners():
-    banners = load_json_file(BANNERS_FILE, DEFAULT_BANNERS)
+    banners = load_collection("banners", BANNERS_FILE, DEFAULT_BANNERS)
     placement = (request.args.get("placement") or "").strip()
     include_inactive = request.args.get("include_inactive") == "true"
 
@@ -998,7 +1131,7 @@ def create_banner():
     detail_val = (body.get("detail") if body.get("detail") is not None else body.get("details")) or ""
     highlights_raw = body.get("highlights")
 
-    banners = load_json_file(BANNERS_FILE, DEFAULT_BANNERS)
+    banners = load_collection("banners", BANNERS_FILE, DEFAULT_BANNERS)
     record = {
         "id": (body.get("id") or f"banner-{uuid.uuid4().hex[:8]}").strip(),
         "active": _parse_bool(body.get("active"), True),
@@ -1016,7 +1149,7 @@ def create_banner():
         "updatedAt": utc_now_iso(),
     }
     banners.insert(0, record)
-    save_json_file(BANNERS_FILE, banners)
+    replace_collection("banners", BANNERS_FILE, banners)
     _CACHE.clear()
     return jsonify({"ok": True, "banner": record}), 201
 
@@ -1031,7 +1164,7 @@ def update_banner(banner_id):
     body = request.form.to_dict() if is_multipart else (request.get_json(silent=True) or {})
     uploaded_img = request.files.get("image") or request.files.get("file")
 
-    banners = load_json_file(BANNERS_FILE, DEFAULT_BANNERS)
+    banners = load_collection("banners", BANNERS_FILE, DEFAULT_BANNERS)
     for item in banners:
         if item.get("id") == banner_id:
             if "active" in body:
@@ -1062,7 +1195,7 @@ def update_banner(banner_id):
             item["id"] = banner_id
             item["version"] = str(uuid.uuid4().hex[:6])
             item["updatedAt"] = utc_now_iso()
-            save_json_file(BANNERS_FILE, banners)
+            replace_collection("banners", BANNERS_FILE, banners)
             _CACHE.clear()
             return jsonify({"ok": True, "banner": item})
 
@@ -1075,11 +1208,11 @@ def delete_banner(banner_id):
     if guard:
         return guard
 
-    banners = load_json_file(BANNERS_FILE, DEFAULT_BANNERS)
+    banners = load_collection("banners", BANNERS_FILE, DEFAULT_BANNERS)
     remaining = [b for b in banners if b.get("id") != banner_id]
     if len(remaining) == len(banners):
         return jsonify({"ok": False, "error": "Banner not found."}), 404
-    save_json_file(BANNERS_FILE, remaining)
+    replace_collection("banners", BANNERS_FILE, remaining)
     _CACHE.clear()
     return jsonify({"ok": True, "deleted": banner_id})
 
@@ -1093,7 +1226,7 @@ def list_inquiries():
     if guard:
         return guard
 
-    inquiries = load_json_file(INQUIRIES_FILE, [])
+    inquiries = load_collection("inquiries", INQUIRIES_FILE, [])
     return jsonify({"ok": True, "inquiries": inquiries})
 
 
@@ -1104,13 +1237,13 @@ def update_inquiry_status(inq_id):
         return guard
 
     body = request.get_json(silent=True) or {}
-    inquiries = load_json_file(INQUIRIES_FILE, [])
+    inquiries = load_collection("inquiries", INQUIRIES_FILE, [])
     for item in inquiries:
         if item.get("id") == inq_id:
             if "status" in body:
                 item["status"] = str(body["status"] or "new").strip()
             item["updatedAt"] = utc_now_iso()
-            save_json_file(INQUIRIES_FILE, inquiries)
+            replace_collection("inquiries", INQUIRIES_FILE, inquiries)
             return jsonify({"ok": True, "inquiry": item})
     return jsonify({"ok": False, "error": "Inquiry not found."}), 404
 
@@ -1158,7 +1291,7 @@ def list_employees():
     if guard:
         return guard
 
-    employees = load_json_file(EMPLOYEES_FILE, DEFAULT_EMPLOYEES)
+    employees = load_collection("employees", EMPLOYEES_FILE, DEFAULT_EMPLOYEES)
     status = (request.args.get("status") or "").strip()
     if status:
         employees = [e for e in employees if e.get("status") == status]
@@ -1177,7 +1310,7 @@ def add_employee():
     if not full_name or not role:
         return jsonify({"ok": False, "error": "fullName and role are required."}), 400
 
-    employees = load_json_file(EMPLOYEES_FILE, DEFAULT_EMPLOYEES)
+    employees = load_collection("employees", EMPLOYEES_FILE, DEFAULT_EMPLOYEES)
     emp_code = (body.get("employeeCode") or f"ZVX-{len(employees) + 1:03d}").strip()
 
     record = {
@@ -1200,7 +1333,7 @@ def add_employee():
     }
 
     employees.append(record)
-    save_json_file(EMPLOYEES_FILE, employees)
+    replace_collection("employees", EMPLOYEES_FILE, employees)
     return jsonify({"ok": True, "employee": record}), 201
 
 
@@ -1211,12 +1344,12 @@ def update_employee(emp_id):
         return guard
 
     body = request.get_json(silent=True) or {}
-    employees = load_json_file(EMPLOYEES_FILE, DEFAULT_EMPLOYEES)
+    employees = load_collection("employees", EMPLOYEES_FILE, DEFAULT_EMPLOYEES)
     for emp in employees:
         if emp.get("id") == emp_id or emp.get("employeeCode") == emp_id:
             emp.update({k: v for k, v in body.items() if k != "id"})
             emp["updatedAt"] = utc_now_iso()
-            save_json_file(EMPLOYEES_FILE, employees)
+            replace_collection("employees", EMPLOYEES_FILE, employees)
             return jsonify({"ok": True, "employee": emp})
     return jsonify({"ok": False, "error": "Employee not found."}), 404
 
@@ -1227,13 +1360,13 @@ def delete_employee(emp_id):
     if guard:
         return guard
 
-    employees = load_json_file(EMPLOYEES_FILE, DEFAULT_EMPLOYEES)
+    employees = load_collection("employees", EMPLOYEES_FILE, DEFAULT_EMPLOYEES)
     remaining = [
         e for e in employees if e.get("id") != emp_id and e.get("employeeCode") != emp_id
     ]
     if len(remaining) == len(employees):
         return jsonify({"ok": False, "error": "Employee not found."}), 404
-    save_json_file(EMPLOYEES_FILE, remaining)
+    replace_collection("employees", EMPLOYEES_FILE, remaining)
     return jsonify({"ok": True, "deleted": emp_id})
 
 
@@ -1246,7 +1379,7 @@ def get_site_data():
     if cached:
         return jsonify({"ok": True, "cached": True, "data": cached})
 
-    banners = load_json_file(BANNERS_FILE, DEFAULT_BANNERS)
+    banners = load_collection("banners", BANNERS_FILE, DEFAULT_BANNERS)
     active_banners = [b for b in banners if b.get("active", True) is not False]
 
     payload = {

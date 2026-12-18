@@ -2,4 +2,4 @@
 __pycache__/
 *.py[cod]
 data/auth_security.json
-media/uploads/
+media/uploads/.env

@@ -1,6 +1,6 @@
 import hashlib
 import hmac
-import json
+import mimetypes
 import os
 import smtplib
 import ssl
@@ -11,27 +11,23 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 
 import certifi
+import gridfs
+from bson import ObjectId
+from bson.errors import InvalidId
 from dotenv import load_dotenv
 from flask import Flask, jsonify, make_response, request, send_from_directory
-from pymongo import MongoClient
+from pymongo import ASCENDING, MongoClient
 from pymongo.errors import PyMongoError
 from werkzeug.utils import secure_filename
 
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(BACKEND_DIR)
-DATA_DIR = os.path.join(BACKEND_DIR, "data")
 load_dotenv(os.path.join(BACKEND_DIR, ".env"))
 
 FRONTEND_CANDIDATES = [
     os.path.join(ROOT_DIR, "frontend", "src"),
     os.path.join(ROOT_DIR, "frontend"),
     ROOT_DIR,
-]
-
-MEDIA_CANDIDATES = [
-    os.path.join(BACKEND_DIR, "media"),
-    os.path.join(ROOT_DIR, "frontend", "public"),
-    os.path.join(ROOT_DIR, "public"),
 ]
 
 DEFAULT_ALLOWED_ORIGINS = {
@@ -57,185 +53,27 @@ env_origins = {
 ALLOWED_ORIGINS = DEFAULT_ALLOWED_ORIGINS | env_origins
 
 MEDIA_BASE_URL = "/api/media"
-ADMIN_EMAIL = (os.getenv("SMTP_USER") or "zarvixdigital@gmail.com").strip()
+ADMIN_EMAIL = (
+    os.getenv("ALERT_EMAIL")
+    or os.getenv("NOTIFY_EMAIL")
+    or os.getenv("SMTP_USER")
+    or "zarvixdigital@gmail.com"
+).strip()
 FIXED_ADMIN_PASSWORD = "".join(
     chr(c) for c in (90, 97, 114, 118, 105, 120, 64, 50, 48, 50, 54)
-)  # Zarvix@2026
+)
 
 MAX_ATTACHMENT_MB = 10
 MAX_ATTACHMENT_BYTES = MAX_ATTACHMENT_MB * 1024 * 1024
 
 ALLOWED_ATTACHMENT_EXTENSIONS = {
-    "pdf",
-    "doc",
-    "docx",
-    "xls",
-    "xlsx",
-    "csv",
-    "txt",
-    "zip",
-    "png",
-    "jpg",
-    "jpeg",
-    "webp",
-    "gif",
-    "svg",
+    "pdf", "doc", "docx", "xls", "xlsx", "csv", "txt", "zip",
+    "png", "jpg", "jpeg", "webp", "gif", "svg",
 }
-
 ALLOWED_IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "gif", "svg"}
 
 PASSWORD_LENGTH = len(FIXED_ADMIN_PASSWORD)
 INPUT_MAX_CHARS = 32
-
-BANNERS_FILE = os.path.join(DATA_DIR, "banners.json")
-INQUIRIES_FILE = os.path.join(DATA_DIR, "inquiries.json")
-EMPLOYEES_FILE = os.path.join(DATA_DIR, "employees.json")
-SERVICES_FILE = os.path.join(DATA_DIR, "services.json")
-AUTH_SECURITY_FILE = os.path.join(DATA_DIR, "auth_security.json")
-
-DEFAULT_BANNERS = [
-    {
-        "id": "hiring-post-1",
-        "active": True,
-        "badge": "WE ARE HIRING — KARACHI",
-        "title": "Hiring Full-Stack Engineers & UI/UX Designers at Zarvix Digital",
-        "subtitle": "Build modern web apps, mobile experiences, and AI workflows with our Karachi engineering team.",
-        "detail": (
-            "Roles open for React / Next.js, Python / FastAPI, Mobile Apps, and UI/UX Design "
-            "in Karachi. Remote & hybrid options available with portfolio-based selection."
-        ),
-        "highlights": ["React & Python", "UI/UX & Web", "Karachi / Hybrid"],
-        "ctaLabel": "Apply / Contact Us",
-        "ctaLink": "/contact",
-        "image": "",
-        "imageUrl": "",
-        "placements": ["home", "get-quote", "contact", "contact-us"],
-        "version": "1",
-    }
-]
-
-DEFAULT_EMPLOYEES = [
-    {
-        "id": "emp-101",
-        "employeeCode": "ZVX-001",
-        "fullName": "Usman Tariq",
-        "role": "Co-Founder & Lead Architect",
-        "department": "Engineering",
-        "email": "usman@zarvixdigital.com",
-        "phone": "+92 300 4189201",
-        "cnic": "42301-7482915-3",
-        "joiningDate": "2025-05-01",
-        "employmentType": "Full-Time",
-        "salaryPkr": 185000,
-        "status": "active",
-        "notes": "System architecture & client delivery",
-        "createdAt": "2025-05-01T09:00:00+00:00",
-    },
-    {
-        "id": "emp-102",
-        "employeeCode": "ZVX-002",
-        "fullName": "Rabia Siddiqui",
-        "role": "Business Development Representative",
-        "department": "Growth & Sales",
-        "email": "rabia@zarvixdigital.com",
-        "phone": "+92 321 8845120",
-        "cnic": "42201-5193847-2",
-        "joiningDate": "2025-07-15",
-        "employmentType": "Full-Time",
-        "salaryPkr": 95000,
-        "status": "active",
-        "notes": "Client outreach, discovery calls & proposals",
-        "createdAt": "2025-07-15T09:00:00+00:00",
-    },
-    {
-        "id": "emp-103",
-        "employeeCode": "ZVX-003",
-        "fullName": "Bilal Ahmed Khan",
-        "role": "Senior Full-Stack Developer",
-        "department": "Engineering",
-        "email": "bilal.khan@zarvixdigital.com",
-        "phone": "+92 333 2904718",
-        "cnic": "42101-6392014-9",
-        "joiningDate": "2025-08-10",
-        "employmentType": "Full-Time",
-        "salaryPkr": 145000,
-        "status": "active",
-        "notes": "React, FastAPI, MongoDB & API integrations",
-        "createdAt": "2025-08-10T09:00:00+00:00",
-    },
-    {
-        "id": "emp-104",
-        "employeeCode": "ZVX-004",
-        "fullName": "Hina Mahmood",
-        "role": "UI/UX & Brand Designer",
-        "department": "Design & Creative",
-        "email": "hina.m@zarvixdigital.com",
-        "phone": "+92 312 6509382",
-        "cnic": "42401-8274610-4",
-        "joiningDate": "2025-09-01",
-        "employmentType": "Full-Time",
-        "salaryPkr": 105000,
-        "status": "on-leave",
-        "notes": "Approved leave until end of month",
-        "createdAt": "2025-09-01T09:00:00+00:00",
-    },
-    {
-        "id": "emp-105",
-        "employeeCode": "ZVX-005",
-        "fullName": "Hamza Raza",
-        "role": "React Native & Mobile Developer",
-        "department": "Engineering",
-        "email": "hamza.raza@zarvixdigital.com",
-        "phone": "+92 305 9173640",
-        "cnic": "36102-4918273-1",
-        "joiningDate": "2025-10-12",
-        "employmentType": "Full-Time",
-        "salaryPkr": 120000,
-        "status": "active",
-        "notes": "Expo / React Native mobile apps",
-        "createdAt": "2025-10-12T09:00:00+00:00",
-    },
-    {
-        "id": "emp-106",
-        "employeeCode": "ZVX-006",
-        "fullName": "Zainab Farooq",
-        "role": "SEO & Digital Marketing Specialist",
-        "department": "Marketing",
-        "email": "zainab.f@zarvixdigital.com",
-        "phone": "+92 345 2048193",
-        "cnic": "42301-1948572-6",
-        "joiningDate": "2025-06-20",
-        "employmentType": "Full-Time",
-        "salaryPkr": 85000,
-        "status": "resigned",
-        "notes": "Resigned after notice period completion",
-        "createdAt": "2025-06-20T09:00:00+00:00",
-    },
-]
-
-DEFAULT_SERVICES_LIST = [
-    {
-        "title": "Website Development",
-        "desc": "We build modern, responsive and high-performance websites that represent your brand perfectly.",
-        "icon": "Website Develpoment.webp",
-        "slug": "website-development",
-        "neonAccent": "hover:shadow-[0_0_40px_rgba(59,130,246,0.25)] hover:border-blue-500/40",
-    },
-    {
-        "title": "App Development",
-        "desc": "We build powerful mobile apps with top-tier fluid performance and secure architecture for Android & iOS.",
-        "icon": "app and game development.webp",
-        "slug": "app-development",
-        "neonAccent": "hover:shadow-[0_0_40px_rgba(34,197,94,0.25)] hover:border-green-500/40",
-    },
-    {
-        "title": "UI/UX Design",
-        "desc": "User-centric wireframes, modern interface designs, and smooth prototypes that guarantee amazing user experiences.",
-        "icon": "web-design-ux-ui2.webp",
-        "slug": "ui-ux",
-        "neonAccent": "hover:shadow-[0_0_40px_rgba(168,85,247,0.25)] hover:border-purple-500/40",
-    },
-]
 
 app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = MAX_ATTACHMENT_BYTES + (512 * 1024)
@@ -246,45 +84,55 @@ _ACTIVE_TOKENS = {}
 
 RATE_LIMIT_MAX = 180
 RATE_LIMIT_WINDOW = 60
-ADMIN_IDLE_TIMEOUT_SECONDS = 60 * 10  # 10 minutes inactivity & session TTL
+ADMIN_IDLE_TIMEOUT_SECONDS = 60 * 10
 TOKEN_TTL_SECONDS = ADMIN_IDLE_TIMEOUT_SECONDS
 
-# ---------------------------------------------------------
-# MONGODB CONNECTION LAYER
-# ---------------------------------------------------------
 _MONGO_CLIENT = None
 _MONGO_DB = None
 _MONGO_STATUS = "disconnected"
+_GRIDFS = None
+
+
+class DatabaseUnavailableError(Exception):
+    pass
 
 
 def init_mongodb():
-    global _MONGO_CLIENT, _MONGO_DB, _MONGO_STATUS
+    global _MONGO_CLIENT, _MONGO_DB, _MONGO_STATUS, _GRIDFS
     uri = (os.getenv("MONGODB_URI") or os.getenv("MONGO_URI") or "").strip()
     db_name = (os.getenv("MONGODB_DB_NAME") or "zarvixdigital").strip()
 
     if not uri:
         _MONGO_STATUS = "no-uri"
-        print("[MONGO] MONGODB_URI not set; using local JSON fallback.")
+        print("[MONGO] MONGODB_URI not set.")
         return None
 
     try:
         client = MongoClient(
             uri,
             tlsCAFile=certifi.where(),
-            serverSelectionTimeoutMS=5000,
-            connectTimeoutMS=5000,
+            serverSelectionTimeoutMS=8000,
+            connectTimeoutMS=8000,
         )
         client.admin.command("ping")
         db = client[db_name]
+        db["banners"].create_index([("id", ASCENDING)], unique=True)
+        db["employees"].create_index([("id", ASCENDING)], unique=True)
+        db["inquiries"].create_index([("id", ASCENDING)], unique=True)
+        db["services"].create_index([("slug", ASCENDING)], unique=True)
+        db["site_media"].create_index([("key", ASCENDING)], unique=True)
+
         _MONGO_CLIENT = client
         _MONGO_DB = db
+        _GRIDFS = gridfs.GridFS(db, collection="media_files")
         _MONGO_STATUS = "connected"
         print(f"[MONGO] Connected to database '{db_name}'.")
         return db
     except PyMongoError as exc:
         _MONGO_DB = None
+        _GRIDFS = None
         _MONGO_STATUS = "error"
-        print(f"[MONGO ERROR] {exc}; using local JSON fallback.")
+        print(f"[MONGO ERROR] {exc}")
         return None
 
 
@@ -292,6 +140,20 @@ def get_mongo_db():
     if _MONGO_DB is None and _MONGO_STATUS != "no-uri":
         return init_mongodb()
     return _MONGO_DB
+
+
+def get_gridfs():
+    db = get_mongo_db()
+    if db is None:
+        return None
+    return _GRIDFS
+
+
+def require_db():
+    db = get_mongo_db()
+    if db is None or _GRIDFS is None:
+        raise DatabaseUnavailableError("MongoDB Atlas / GridFS is unavailable.")
+    return db, _GRIDFS
 
 
 def utc_now_iso() -> str:
@@ -311,55 +173,26 @@ def _strip_mongo_id(doc: dict) -> dict:
     return clean
 
 
-def save_json_file(path: str, data):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    tmp_path = f"{path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    os.replace(tmp_path, path)
+def _doc_key_field(collection_name: str) -> str:
+    return "slug" if collection_name == "services" else "id"
 
 
-def load_json_file(path: str, default):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    if not os.path.isfile(path):
-        save_json_file(path, default)
-        return json.loads(json.dumps(default))
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if path == EMPLOYEES_FILE and isinstance(data, list) and len(data) == 0:
-        seeded = json.loads(json.dumps(DEFAULT_EMPLOYEES))
-        save_json_file(EMPLOYEES_FILE, seeded)
-        return seeded
-    return data
+def load_collection(collection_name: str) -> list:
+    db, _ = require_db()
+    col = db[collection_name]
+    sort_spec = [("createdAt", -1)] if collection_name == "inquiries" else [("_id", 1)]
+    return [_strip_mongo_id(d) for d in col.find({}).sort(sort_spec)]
 
 
-def load_collection(collection_name: str, file_path: str, default_items: list) -> list:
-    db = get_mongo_db()
-    if db is not None:
-        try:
-            col = db[collection_name]
-            count = col.count_documents({})
-            if count == 0 and default_items:
-                seed_docs = [dict(item) for item in default_items]
-                col.insert_many(seed_docs)
-            docs = list(col.find({}))
-            return [_strip_mongo_id(d) for d in docs]
-        except PyMongoError as exc:
-            print(f"[MONGO READ {collection_name}] {exc}")
-    return load_json_file(file_path, default_items)
+def upsert_doc(collection_name: str, doc: dict):
+    db, _ = require_db()
+    key_field = _doc_key_field(collection_name)
+    db[collection_name].update_one({key_field: doc[key_field]}, {"$set": dict(doc)}, upsert=True)
 
 
-def replace_collection(collection_name: str, file_path: str, items: list):
-    save_json_file(file_path, items)
-    db = get_mongo_db()
-    if db is not None:
-        try:
-            col = db[collection_name]
-            col.delete_many({})
-            if items:
-                col.insert_many([dict(item) for item in items])
-        except PyMongoError as exc:
-            print(f"[MONGO WRITE {collection_name}] {exc}")
+def delete_doc(collection_name: str, mongo_filter: dict) -> bool:
+    db, _ = require_db()
+    return db[collection_name].delete_one(mongo_filter).deleted_count > 0
 
 
 def build_default_auth_state():
@@ -376,66 +209,33 @@ def build_default_auth_state():
 
 
 def load_auth_state():
-    db = get_mongo_db()
-    if db is not None:
-        try:
-            col = db["auth_security"]
-            doc = col.find_one({"_key": "admin_auth"})
-            if not doc or not doc.get("passwordHash") or not doc.get("salt"):
-                state = build_default_auth_state()
-                col.replace_one({"_key": "admin_auth"}, state, upsert=True)
-                return _strip_mongo_id(state)
-
-            expected = hash_password(FIXED_ADMIN_PASSWORD, doc["salt"])
-            if not hmac.compare_digest(expected, str(doc["passwordHash"])):
-                doc["passwordHash"] = expected
-                doc["updatedAt"] = utc_now_iso()
-                col.replace_one({"_key": "admin_auth"}, doc, upsert=True)
-
-            doc.setdefault("clients", {})
-            return _strip_mongo_id(doc)
-        except PyMongoError as exc:
-            print(f"[MONGO AUTH READ] {exc}")
-
-    os.makedirs(DATA_DIR, exist_ok=True)
-    if not os.path.isfile(AUTH_SECURITY_FILE):
+    db, _ = require_db()
+    col = db["auth_security"]
+    doc = col.find_one({"_key": "admin_auth"})
+    if not doc or not doc.get("passwordHash") or not doc.get("salt"):
         state = build_default_auth_state()
-        save_json_file(AUTH_SECURITY_FILE, state)
-        return state
-    try:
-        with open(AUTH_SECURITY_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        data = {}
+        col.update_one({"_key": "admin_auth"}, {"$set": state}, upsert=True)
+        return _strip_mongo_id(state)
 
-    if not isinstance(data, dict) or not data.get("passwordHash") or not data.get("salt"):
-        state = build_default_auth_state()
-        save_json_file(AUTH_SECURITY_FILE, state)
-        return state
+    expected = hash_password(FIXED_ADMIN_PASSWORD, doc["salt"])
+    if not hmac.compare_digest(expected, str(doc["passwordHash"])):
+        doc["passwordHash"] = expected
+        doc["updatedAt"] = utc_now_iso()
+        col.update_one({"_key": "admin_auth"}, {"$set": doc}, upsert=True)
 
-    expected = hash_password(FIXED_ADMIN_PASSWORD, data["salt"])
-    if not hmac.compare_digest(expected, str(data["passwordHash"])):
-        data["passwordHash"] = expected
-        data["updatedAt"] = utc_now_iso()
-        save_json_file(AUTH_SECURITY_FILE, data)
-
-    data.setdefault("clients", {})
-    return data
+    doc.setdefault("clients", {})
+    return _strip_mongo_id(doc)
 
 
 def save_auth_state(state):
+    db, _ = require_db()
     payload = dict(state)
     payload["_key"] = "admin_auth"
-    save_json_file(AUTH_SECURITY_FILE, payload)
-    db = get_mongo_db()
-    if db is not None:
-        try:
-            db["auth_security"].replace_one({"_key": "admin_auth"}, payload, upsert=True)
-        except PyMongoError as exc:
-            print(f"[MONGO AUTH WRITE] {exc}")
+    db["auth_security"].update_one({"_key": "admin_auth"}, {"$set": payload}, upsert=True)
 
 
 init_mongodb()
+
 
 # ---------------------------------------------------------
 # AUTH, RATE LIMIT & HELPERS
@@ -615,14 +415,6 @@ def media_url(filename: str) -> str:
     return f"{MEDIA_BASE_URL}/{clean}"
 
 
-def find_media_dir() -> str:
-    for folder in MEDIA_CANDIDATES:
-        if os.path.isdir(folder):
-            return folder
-    os.makedirs(MEDIA_CANDIDATES[0], exist_ok=True)
-    return MEDIA_CANDIDATES[0]
-
-
 def find_index_dir() -> str:
     for folder in FRONTEND_CANDIDATES:
         if os.path.isfile(os.path.join(folder, "index.html")):
@@ -659,28 +451,47 @@ def save_uploaded_file(file_storage, subfolder: str, allowed_exts: set):
     if not _has_ext(original_name, allowed_exts):
         return None, f"Unsupported file format for '{original_name}'."
 
-    file_storage.stream.seek(0, os.SEEK_END)
-    size_bytes = file_storage.stream.tell()
-    file_storage.stream.seek(0)
-
+    file_bytes = file_storage.read()
+    size_bytes = len(file_bytes)
     if size_bytes > MAX_ATTACHMENT_BYTES:
         return None, f"File exceeds the {MAX_ATTACHMENT_MB} MB limit."
 
+    db, fs = require_db()
     safe_orig = secure_filename(original_name) or "file"
     unique_name = f"{uuid.uuid4().hex[:10]}_{safe_orig}"
-    rel_path = f"{subfolder}/{unique_name}"
+    rel_key = f"{subfolder}/{unique_name}"
+    mime_type = (
+        file_storage.mimetype
+        or mimetypes.guess_type(original_name)[0]
+        or "application/octet-stream"
+    )
 
-    media_dir = find_media_dir()
-    target_dir = os.path.join(media_dir, subfolder)
-    os.makedirs(target_dir, exist_ok=True)
-
-    file_storage.save(os.path.join(target_dir, unique_name))
+    file_id = fs.put(
+        file_bytes,
+        filename=unique_name,
+        contentType=mime_type,
+        metadata={"key": rel_key, "originalName": original_name},
+    )
+    db["site_media"].update_one(
+        {"key": rel_key},
+        {
+            "$set": {
+                "key": rel_key,
+                "file_id": file_id,
+                "contentType": mime_type,
+                "updatedAt": utc_now_iso(),
+            }
+        },
+        upsert=True,
+    )
     return {
+        "fileId": str(file_id),
         "fileName": unique_name,
         "originalName": original_name,
         "sizeBytes": size_bytes,
-        "mimeType": file_storage.mimetype or "application/octet-stream",
-        "url": media_url(rel_path),
+        "mimeType": mime_type,
+        "storage": "gridfs",
+        "url": media_url(str(file_id)),
     }, None
 
 
@@ -741,6 +552,7 @@ def store_inquiry(body: dict, uploaded_file=None):
         if file_err:
             return None, file_err
 
+    created_at = utc_now_iso()
     email_sent = False
     try:
         email_sent = send_email_notification(
@@ -754,7 +566,7 @@ def store_inquiry(body: dict, uploaded_file=None):
                 "subject": subject,
                 "message": message,
                 "attachment": attachment_info,
-                "createdAt": utc_now_iso(),
+                "createdAt": created_at,
             }
         )
     except Exception:
@@ -774,13 +586,10 @@ def store_inquiry(body: dict, uploaded_file=None):
         "alertSent": email_sent,
         "alertEmail": ADMIN_EMAIL,
         "status": "new",
-        "createdAt": utc_now_iso(),
+        "createdAt": created_at,
     }
 
-    inquiries = load_collection("inquiries", INQUIRIES_FILE, [])
-    inquiries.insert(0, record)
-    replace_collection("inquiries", INQUIRIES_FILE, inquiries)
-
+    upsert_doc("inquiries", record)
     return {"record": record, "emailSent": email_sent, "alertEmail": ADMIN_EMAIL}, None
 
 
@@ -826,6 +635,16 @@ def _allow_origin(origin: str) -> bool:
     )
 
 
+@app.errorhandler(DatabaseUnavailableError)
+def handle_db_unavailable(err):
+    return jsonify({"ok": False, "error": str(err)}), 503
+
+
+@app.errorhandler(PyMongoError)
+def handle_pymongo_error(err):
+    return jsonify({"ok": False, "error": "Database operation failed."}), 503
+
+
 @app.errorhandler(413)
 def handle_payload_too_large(err):
     return (
@@ -848,20 +667,22 @@ def guard_requests():
 
     if request.path.startswith("/api/"):
         client_key = get_client_key()
-        auth_state = load_auth_state()
-        rec = get_client_record(auth_state, client_key)
-
-        if rec.get("serverBlocked") and not request.path.startswith("/api/admin/auth/"):
-            return (
-                jsonify(
-                    {
-                        "ok": False,
-                        "serverBlocked": True,
-                        "error": "Server blocked after 15 failed password attempts.",
-                    }
-                ),
-                403,
-            )
+        try:
+            auth_state = load_auth_state()
+            rec = get_client_record(auth_state, client_key)
+            if rec.get("serverBlocked") and not request.path.startswith("/api/admin/auth/"):
+                return (
+                    jsonify(
+                        {
+                            "ok": False,
+                            "serverBlocked": True,
+                            "error": "Server blocked after 15 failed password attempts.",
+                        }
+                    ),
+                    403,
+                )
+        except (DatabaseUnavailableError, PyMongoError):
+            pass
 
         now = time.time()
         timestamps = [t for t in _RATE_LOG[client_key] if now - t < RATE_LIMIT_WINDOW]
@@ -903,23 +724,42 @@ def health_check():
             "ok": True,
             "service": "zarvix-backend",
             "status": "healthy",
+            "storage": "mongodb-atlas-only",
             "mongodb": "connected" if db is not None else _MONGO_STATUS,
+            "gridfs": db is not None and _GRIDFS is not None,
         }
     )
 
 
 @app.get("/api/media/<path:filename>")
 def serve_media(filename):
-    safe_path = os.path.normpath(filename).replace("\\", "/")
+    safe_path = os.path.normpath(filename).replace("\\", "/").lstrip("/")
     if safe_path.startswith("..") or os.path.isabs(safe_path):
         return jsonify({"ok": False, "error": "Invalid media path."}), 400
 
-    media_dir = find_media_dir()
-    full_path = os.path.join(media_dir, safe_path)
-    if not os.path.isfile(full_path):
-        return jsonify({"ok": False, "error": f"Media '{safe_path}' not found."}), 404
+    db, fs = require_db()
+    oid_str = safe_path.split("db/", 1)[1] if safe_path.startswith("db/") else safe_path
+    try:
+        grid_out = fs.get(ObjectId(oid_str))
+        resp = make_response(grid_out.read())
+        resp.headers["Content-Type"] = grid_out.content_type or "application/octet-stream"
+        resp.headers["Cache-Control"] = "public, max-age=86400"
+        return resp
+    except (InvalidId, gridfs.NoFile):
+        pass
 
-    return send_from_directory(media_dir, safe_path)
+    meta_doc = db["site_media"].find_one({"key": safe_path})
+    if meta_doc and meta_doc.get("file_id"):
+        try:
+            grid_out = fs.get(meta_doc["file_id"])
+            resp = make_response(grid_out.read())
+            resp.headers["Content-Type"] = grid_out.content_type or "application/octet-stream"
+            resp.headers["Cache-Control"] = "public, max-age=86400"
+            return resp
+        except gridfs.NoFile:
+            pass
+
+    return jsonify({"ok": False, "error": f"Media '{safe_path}' not found."}), 404
 
 
 # ---------------------------------------------------------
@@ -990,15 +830,7 @@ def admin_auth_login():
         )
 
     if len(password) > INPUT_MAX_CHARS:
-        return (
-            jsonify(
-                {
-                    "ok": False,
-                    "error": f"Maximum {INPUT_MAX_CHARS} characters allowed.",
-                }
-            ),
-            400,
-        )
+        return jsonify({"ok": False, "error": f"Maximum {INPUT_MAX_CHARS} characters allowed."}), 400
 
     expected_hash = hash_password(password, auth_state["salt"])
     if hmac.compare_digest(expected_hash, auth_state["passwordHash"]):
@@ -1076,7 +908,7 @@ def admin_auth_logout():
 # ---------------------------------------------------------
 @app.get("/api/services")
 def get_services():
-    services = load_collection("services", SERVICES_FILE, DEFAULT_SERVICES_LIST)
+    services = load_collection("services")
     return jsonify({"ok": True, "services": services})
 
 
@@ -1085,7 +917,7 @@ def get_services():
 # ---------------------------------------------------------
 @app.get("/api/banners")
 def get_banners():
-    banners = load_collection("banners", BANNERS_FILE, DEFAULT_BANNERS)
+    banners = load_collection("banners")
     placement = (request.args.get("placement") or "").strip()
     include_inactive = request.args.get("include_inactive") == "true"
 
@@ -1129,9 +961,7 @@ def create_banner():
         image_url = image_name if image_name.startswith("http") else media_url(image_name)
 
     detail_val = (body.get("detail") if body.get("detail") is not None else body.get("details")) or ""
-    highlights_raw = body.get("highlights")
 
-    banners = load_collection("banners", BANNERS_FILE, DEFAULT_BANNERS)
     record = {
         "id": (body.get("id") or f"banner-{uuid.uuid4().hex[:8]}").strip(),
         "active": _parse_bool(body.get("active"), True),
@@ -1139,7 +969,7 @@ def create_banner():
         "title": title,
         "subtitle": (body.get("subtitle") or "").strip(),
         "detail": str(detail_val).strip(),
-        "highlights": _parse_highlights(highlights_raw),
+        "highlights": _parse_highlights(body.get("highlights")),
         "ctaLabel": (body.get("ctaLabel") or "Contact Us").strip(),
         "ctaLink": (body.get("ctaLink") or "/contact").strip(),
         "image": image_name,
@@ -1148,8 +978,7 @@ def create_banner():
         "version": str(uuid.uuid4().hex[:6]),
         "updatedAt": utc_now_iso(),
     }
-    banners.insert(0, record)
-    replace_collection("banners", BANNERS_FILE, banners)
+    upsert_doc("banners", record)
     _CACHE.clear()
     return jsonify({"ok": True, "banner": record}), 201
 
@@ -1164,7 +993,7 @@ def update_banner(banner_id):
     body = request.form.to_dict() if is_multipart else (request.get_json(silent=True) or {})
     uploaded_img = request.files.get("image") or request.files.get("file")
 
-    banners = load_collection("banners", BANNERS_FILE, DEFAULT_BANNERS)
+    banners = load_collection("banners")
     for item in banners:
         if item.get("id") == banner_id:
             if "active" in body:
@@ -1182,9 +1011,7 @@ def update_banner(banner_id):
                 item["placements"] = _parse_placements(body["placements"])
 
             if uploaded_img and uploaded_img.filename:
-                saved, img_err = save_uploaded_file(
-                    uploaded_img, "banners", ALLOWED_IMAGE_EXTENSIONS
-                )
+                saved, img_err = save_uploaded_file(uploaded_img, "banners", ALLOWED_IMAGE_EXTENSIONS)
                 if img_err:
                     return jsonify({"ok": False, "error": img_err}), 400
                 item["image"] = f"banners/{saved['fileName']}"
@@ -1195,7 +1022,7 @@ def update_banner(banner_id):
             item["id"] = banner_id
             item["version"] = str(uuid.uuid4().hex[:6])
             item["updatedAt"] = utc_now_iso()
-            replace_collection("banners", BANNERS_FILE, banners)
+            upsert_doc("banners", item)
             _CACHE.clear()
             return jsonify({"ok": True, "banner": item})
 
@@ -1208,11 +1035,9 @@ def delete_banner(banner_id):
     if guard:
         return guard
 
-    banners = load_collection("banners", BANNERS_FILE, DEFAULT_BANNERS)
-    remaining = [b for b in banners if b.get("id") != banner_id]
-    if len(remaining) == len(banners):
+    deleted = delete_doc("banners", {"id": banner_id})
+    if not deleted:
         return jsonify({"ok": False, "error": "Banner not found."}), 404
-    replace_collection("banners", BANNERS_FILE, remaining)
     _CACHE.clear()
     return jsonify({"ok": True, "deleted": banner_id})
 
@@ -1226,7 +1051,7 @@ def list_inquiries():
     if guard:
         return guard
 
-    inquiries = load_collection("inquiries", INQUIRIES_FILE, [])
+    inquiries = load_collection("inquiries")
     return jsonify({"ok": True, "inquiries": inquiries})
 
 
@@ -1237,13 +1062,13 @@ def update_inquiry_status(inq_id):
         return guard
 
     body = request.get_json(silent=True) or {}
-    inquiries = load_collection("inquiries", INQUIRIES_FILE, [])
+    inquiries = load_collection("inquiries")
     for item in inquiries:
         if item.get("id") == inq_id:
             if "status" in body:
                 item["status"] = str(body["status"] or "new").strip()
             item["updatedAt"] = utc_now_iso()
-            replace_collection("inquiries", INQUIRIES_FILE, inquiries)
+            upsert_doc("inquiries", item)
             return jsonify({"ok": True, "inquiry": item})
     return jsonify({"ok": False, "error": "Inquiry not found."}), 404
 
@@ -1291,7 +1116,7 @@ def list_employees():
     if guard:
         return guard
 
-    employees = load_collection("employees", EMPLOYEES_FILE, DEFAULT_EMPLOYEES)
+    employees = load_collection("employees")
     status = (request.args.get("status") or "").strip()
     if status:
         employees = [e for e in employees if e.get("status") == status]
@@ -1310,7 +1135,7 @@ def add_employee():
     if not full_name or not role:
         return jsonify({"ok": False, "error": "fullName and role are required."}), 400
 
-    employees = load_collection("employees", EMPLOYEES_FILE, DEFAULT_EMPLOYEES)
+    employees = load_collection("employees")
     emp_code = (body.get("employeeCode") or f"ZVX-{len(employees) + 1:03d}").strip()
 
     record = {
@@ -1332,8 +1157,7 @@ def add_employee():
         "createdAt": utc_now_iso(),
     }
 
-    employees.append(record)
-    replace_collection("employees", EMPLOYEES_FILE, employees)
+    upsert_doc("employees", record)
     return jsonify({"ok": True, "employee": record}), 201
 
 
@@ -1344,12 +1168,12 @@ def update_employee(emp_id):
         return guard
 
     body = request.get_json(silent=True) or {}
-    employees = load_collection("employees", EMPLOYEES_FILE, DEFAULT_EMPLOYEES)
+    employees = load_collection("employees")
     for emp in employees:
         if emp.get("id") == emp_id or emp.get("employeeCode") == emp_id:
             emp.update({k: v for k, v in body.items() if k != "id"})
             emp["updatedAt"] = utc_now_iso()
-            replace_collection("employees", EMPLOYEES_FILE, employees)
+            upsert_doc("employees", emp)
             return jsonify({"ok": True, "employee": emp})
     return jsonify({"ok": False, "error": "Employee not found."}), 404
 
@@ -1360,13 +1184,9 @@ def delete_employee(emp_id):
     if guard:
         return guard
 
-    employees = load_collection("employees", EMPLOYEES_FILE, DEFAULT_EMPLOYEES)
-    remaining = [
-        e for e in employees if e.get("id") != emp_id and e.get("employeeCode") != emp_id
-    ]
-    if len(remaining) == len(employees):
+    deleted = delete_doc("employees", {"$or": [{"id": emp_id}, {"employeeCode": emp_id}]})
+    if not deleted:
         return jsonify({"ok": False, "error": "Employee not found."}), 404
-    replace_collection("employees", EMPLOYEES_FILE, remaining)
     return jsonify({"ok": True, "deleted": emp_id})
 
 
@@ -1379,7 +1199,7 @@ def get_site_data():
     if cached:
         return jsonify({"ok": True, "cached": True, "data": cached})
 
-    banners = load_collection("banners", BANNERS_FILE, DEFAULT_BANNERS)
+    banners = load_collection("banners")
     active_banners = [b for b in banners if b.get("active", True) is not False]
 
     payload = {

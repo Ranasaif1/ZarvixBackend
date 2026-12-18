@@ -1,0 +1,36 @@
+[
+  {
+    "id": "banner-69c59b19",
+    "active": true,
+    "badge": "WE ARE HIRING",
+    "title": "Sales Executive",
+    "subtitle": "",
+    "ctaLabel": "Contact Us",
+    "ctaLink": "http://127.0.0.1:5500/frontend/#/contact",
+    "image": "",
+    "imageUrl": "",
+    "placements": [
+      "home",
+      "get-quote",
+      "contact"
+    ],
+    "version": "fb8a5a",
+    "updatedAt": "2026-12-16T07:55:32.499961+00:00"
+  },
+  {
+    "id": "hiring-post-1",
+    "active": true,
+    "badge": "WE ARE HIRING",
+    "title": "Hiring Developers & Designers at Zarvix Digital",
+    "subtitle": "Join our Karachi team — send your portfolio or reach out for project & role details.",
+    "ctaLabel": "Contact Us",
+    "ctaLink": "/contact-us",
+    "placements": [
+      "home",
+      "get-quote",
+      "contact-us"
+    ],
+    "version": "3adbac",
+    "updatedAt": "2026-12-16T07:59:06.266675+00:00"
+  }
+]

@@ -1,0 +1,5 @@
+.env
+__pycache__/
+*.py[cod]
+data/auth_security.json
+media/uploads/

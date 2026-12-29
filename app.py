@@ -53,6 +53,7 @@ env_origins = {
 ALLOWED_ORIGINS = DEFAULT_ALLOWED_ORIGINS | env_origins
 
 MEDIA_BASE_URL = "/api/media"
+MEDIA_CACHE_CONTROL = "public, max-age=31536000, immutable"
 ADMIN_EMAIL = (
     os.getenv("ALERT_EMAIL")
     or os.getenv("NOTIFY_EMAIL")
@@ -701,7 +702,9 @@ def add_headers(response):
         response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Admin-Token"
         response.headers["Vary"] = "Origin"
 
-    if request.path.startswith("/api/media/") or request.path.endswith(
+    if request.path.startswith("/api/media/"):
+        response.headers.setdefault("Cache-Control", MEDIA_CACHE_CONTROL)
+    elif request.path.endswith(
         (".js", ".css", ".webp", ".png", ".jpg", ".jpeg", ".svg", ".ico")
     ):
         response.headers["Cache-Control"] = "public, max-age=3600"
@@ -738,28 +741,34 @@ def serve_media(filename):
         return jsonify({"ok": False, "error": "Invalid media path."}), 400
 
     db, fs = require_db()
+    grid_out = None
+
     oid_str = safe_path.split("db/", 1)[1] if safe_path.startswith("db/") else safe_path
     try:
         grid_out = fs.get(ObjectId(oid_str))
-        resp = make_response(grid_out.read())
-        resp.headers["Content-Type"] = grid_out.content_type or "application/octet-stream"
-        resp.headers["Cache-Control"] = "public, max-age=86400"
-        return resp
     except (InvalidId, gridfs.NoFile):
-        pass
+        meta_doc = db["site_media"].find_one({"key": safe_path})
+        if meta_doc and meta_doc.get("file_id"):
+            try:
+                grid_out = fs.get(meta_doc["file_id"])
+            except gridfs.NoFile:
+                grid_out = None
 
-    meta_doc = db["site_media"].find_one({"key": safe_path})
-    if meta_doc and meta_doc.get("file_id"):
-        try:
-            grid_out = fs.get(meta_doc["file_id"])
-            resp = make_response(grid_out.read())
-            resp.headers["Content-Type"] = grid_out.content_type or "application/octet-stream"
-            resp.headers["Cache-Control"] = "public, max-age=86400"
-            return resp
-        except gridfs.NoFile:
-            pass
+    if grid_out is None:
+        return jsonify({"ok": False, "error": f"Media '{safe_path}' not found."}), 404
 
-    return jsonify({"ok": False, "error": f"Media '{safe_path}' not found."}), 404
+    etag = f'"{getattr(grid_out, "md5", None) or grid_out._id}"'
+    if request.headers.get("If-None-Match") == etag:
+        resp = make_response("", 304)
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = MEDIA_CACHE_CONTROL
+        return resp
+
+    resp = make_response(grid_out.read())
+    resp.headers["Content-Type"] = grid_out.content_type or "application/octet-stream"
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = MEDIA_CACHE_CONTROL
+    return resp
 
 
 # ---------------------------------------------------------
@@ -1201,9 +1210,11 @@ def get_site_data():
 
     banners = load_collection("banners")
     active_banners = [b for b in banners if b.get("active", True) is not False]
+    latest_version = str(active_banners[0].get("version") or "") if active_banners else ""
 
     payload = {
         "brand": "Zarvix Digital",
+        "version": latest_version,
         "email": ADMIN_EMAIL,
         "whatsapp": "923061247168",
         "logoImage": media_url("logo.png"),
